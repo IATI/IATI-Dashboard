@@ -427,10 +427,11 @@ Reporting Org: {{ publisher.human_readable_name }} {{ super() }}
                         <th>Organisations <a href="{{ stats_url }}/current/inverted-file-publisher/{{ publisher.short_name }}/organisations.json">(J)</a></th>
                         <th>Dataset Size <a href="{{ stats_url }}/current/inverted-file-publisher/{{ publisher.short_name }}/file_size.json">(J)</a></th>
                         <th>Version <a href="{{ stats_url }}/current/inverted-file-publisher/{{ publisher.short_name }}/versions.json">(J)</a></th>
+                        <th>Latest history entry</th>
                     </tr>
                 </thead>
                 <tbody>
-                    {% for dataset in publisher.dataset_set.all().order_by("short_name").defer("stats_json") %}
+                    {% for dataset in datasets %}
                     <tr>
                         <td class="break"><a href="{{ url('dash-headlines-dataset-detail', args=[dataset.short_name]) }}">{{ dataset.short_name }}</a></td>
                         <td>
@@ -443,6 +444,19 @@ Reporting Org: {{ publisher.human_readable_name }} {{ super() }}
                         <td>
                             {% if dataset.versions %}
                                 {{ dataset.versions.keys()|first }}
+                            {% endif %}
+                        </td>
+                        <td>
+                            {% if latest_events is none %}
+                                History unavailable
+                            {% elif dataset.id in latest_events %}
+                                {% set event = latest_events[dataset.id] %}
+                                <a href="{{ url('dash-headlines-dataset-detail', args=[dataset.short_name]) }}#h_history">
+                                    <time class="text-nowrap" datetime="{{ event.message_date.isoformat(timespec='milliseconds') }}">{{ event.message_date.strftime('%Y-%m-%d %H:%M:%S UTC') }}</time><br>
+                                    {{ event.label }}
+                                </a>
+                            {% else %}
+                                No history yet
                             {% endif %}
                         </td>
                     </tr>

@@ -76,6 +76,10 @@ python manage.py migrate
 python manage.py dashboard_import
 ```
 
+To see the latest history entry for each dataset on a reporting organisation page,
+point `ACTIVITY_STREAM_DATABASE_URL` at a database with the `dataset_activity_stream`
+table managed by `iati-activity-stream`. The Datasets table shows "History unavailable"
+if the database is unreachable and "No history yet" for a dataset with no visible entries.
 
 ### 4. Build static data and graphs
 

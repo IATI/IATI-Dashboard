@@ -4,11 +4,13 @@ import collections
 import csv
 import datetime
 import json
+import logging
 import subprocess
 
 import dateutil.parser
 from django.conf import settings
 from django.core.paginator import Paginator
+from django.db import OperationalError
 from django.db.models import Count, F, Q
 from django.http import Http404, HttpResponse
 from django.template import loader
@@ -41,6 +43,8 @@ from ..data import (
     slugs,
 )
 from . import template_funcs
+
+logger = logging.getLogger(__name__)
 
 COMMIT_HASH = (
     subprocess.run("git show --format=%H --no-patch".split(), cwd=filepaths.join_base_path(""), capture_output=True)
@@ -83,17 +87,43 @@ LICENSES_PER_PUBLISHER = [license for license, publisher in LICENSES_AND_PUBLISH
 PUBLISHER_LICENSE_COUNT = dict((x, LICENSES_PER_PUBLISHER.count(x)) for x in set(LICENSES_PER_PUBLISHER))
 
 
-def _get_licenses_for_publisher(short_name):
-    # Check publisher is in the compiled list of CKAN data
-    # Arises from https://github.com/IATI/IATI-Dashboard/issues/408
-
-    # Return unique licenses used
-    return set(
-        [
-            (dataset.metadata_json["licence_id"] if dataset.metadata_json.get("licence_id") else "notspecified")
-            for dataset in models.ReportingOrg.objects.get(short_name=short_name).dataset_set.all()
-        ]
+def _dataset_history():
+    # Only visible entries should count towards page boundaries or the latest event.
+    supported = Q()
+    for message_type, category in activity_streams.REGISTRY:
+        match = Q(message_type=message_type)
+        if category is not None:
+            match &= Q(display_category=category)
+        supported |= match
+    return models.DatasetHistoricEvent.objects.using("activity_stream").filter(
+        supported, Q(display_category__isnull=True) | ~Q(display_category="CONTENT_CHANGED_ANY")
     )
+
+
+def _latest_dataset_events(datasets):
+    if not datasets:
+        return {}
+
+    # DISTINCT ON returns the first history entry for each dataset without pulling in the payloads.
+    events = (
+        _dataset_history()
+        .filter(dataset_id__in=[dataset.id for dataset in datasets])
+        .order_by("dataset_id", "-message_date", "-id")
+        .distinct("dataset_id")
+        .only("dataset_id", "message_date", "message_type", "display_category")
+    )
+    try:
+        return {
+            event.dataset_id: {
+                "message_date": event.message_date,
+                "label": handler.label,
+            }
+            for event in events
+            if (handler := activity_streams.get_handler(event.message_type, event.display_category))
+        }
+    except OperationalError:
+        logger.warning("Could not load dataset history from the activity stream")
+        return None
 
 
 def _registration_agency(orgid):
@@ -299,7 +329,10 @@ def headlines_publisher_detail(request, publisher_short_name=None):
     context = _make_context("publishers", include_large_dicts=False)
     context["breadcrumbs"].append({"view": PAGE_VIEW_NAMES["publisher"], "title": publisher.human_readable_name})
     context["publisher"] = publisher
-    context["publisher_licenses"] = _get_licenses_for_publisher(publisher_short_name)
+    datasets = publisher.dataset_set.order_by("short_name").defer("stats_json")
+    context["datasets"] = datasets
+    context["publisher_licenses"] = {dataset.metadata_json.get("licence_id") or "notspecified" for dataset in datasets}
+    context["latest_events"] = _latest_dataset_events(datasets)
 
     try:
         context["budget_table"] = [
@@ -436,12 +469,7 @@ def headlines_dataset_detail(request, dataset_short_name: str | None = None) -> 
     except models.Dataset.DoesNotExist:
         raise Http404("Dataset does not exist")
 
-    dataset_history_qs = (
-        models.DatasetHistoricEvent.objects.using("activity_stream")
-        .filter(dataset_id=dataset.id)
-        .filter(Q(display_category__isnull=True) | ~Q(display_category="CONTENT_CHANGED_ANY"))
-        .order_by("-message_date", "-id")
-    )
+    dataset_history_qs = _dataset_history().filter(dataset_id=dataset.id).order_by("-message_date", "-id")
 
     paginator = Paginator(dataset_history_qs, ACTIVITY_STREAM_HISTORY_PAGE_SIZE)
 
@@ -454,7 +482,6 @@ def headlines_dataset_detail(request, dataset_short_name: str | None = None) -> 
             **activity_streams.render_message_type_for_payload(item.message_type, item.display_category, item.payload),
         }
         for item in history_page.object_list
-        if activity_streams.message_type_has_handler(item.message_type, item.display_category)
     ]
 
     template = loader.get_template("dataset.html")
