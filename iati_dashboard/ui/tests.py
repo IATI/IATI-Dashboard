@@ -2,8 +2,9 @@ import datetime
 import importlib
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
-from django.db import connections
+from django.db import OperationalError, connections
 from django.test import TestCase
 from django.urls import reverse
 
@@ -60,6 +61,61 @@ class BasicPageTests(TestCase):
         self.assertEqual(self.client.get(reverse("dash-exploringdata")).status_code, 200)
         self.assertEqual(self.client.get(reverse("dash-faq")).status_code, 200)
         self.assertEqual(self.client.get(reverse("dash-registrationagencies")).status_code, 200)
+
+    def test_publisher_shows_latest_visible_event_per_dataset(self):
+        publisher = models.ReportingOrg.objects.get(short_name="zsl")
+        first, second, empty = [
+            models.Dataset.objects.create(reporting_org=publisher, short_name=name, source_url="https://example.org/")
+            for name in ("first", "second", "empty")
+        ]
+        for event_id, (dataset, day, message_type, category) in enumerate(
+            [
+                (first, 1, "DATASET_CREATED", None),
+                (first, 2, "DATASET_UPDATED", None),
+                (first, 2, "DATASET_CHECK_RESULT", "DOWNLOAD_STATUS_CHANGED"),
+                (first, 3, "DATASET_CHECK_RESULT", "CONTENT_CHANGED_ANY"),
+                (first, 4, "DATASET_CHECK_RESULT", "UNKNOWN"),
+                (second, 5, "DATASET_UPDATED", None),
+                (second, 6, "DATASET_UPDATED", "CONTENT_CHANGED_ANY"),
+                (empty, 6, "UNKNOWN", None),
+            ]
+        ):
+            models.DatasetHistoricEvent.objects.using("activity_stream").create(
+                id=uuid.UUID(int=event_id),
+                dataset_id=dataset.id,
+                message_date=datetime.datetime(2026, 1, day, 12, microsecond=123456, tzinfo=datetime.timezone.utc),
+                message_type=message_type,
+                display_category=category,
+                payload={},
+            )
+
+        with self.assertNumQueries(1, using="activity_stream"):
+            response = self.client.get(reverse("dash-headlines-publisher-detail", args=(publisher.short_name,)))
+
+        for dataset, day, label in [(first, 2, "Download status changed"), (second, 5, "Metadata updated")]:
+            url = reverse("dash-headlines-dataset-detail", args=(dataset.short_name,))
+            date = f"2026-01-{day:02}"
+            self.assertContains(
+                response,
+                f'<a href="{url}#h_history">'
+                f'<time class="text-nowrap" datetime="{date}T12:00:00.123+00:00">{date} 12:00:00 UTC</time>'
+                f"<br>{label}</a>",
+                html=True,
+            )
+        self.assertContains(response, "<td>No history yet</td>", html=True)
+        self.assertNotContains(
+            response, reverse("dash-headlines-dataset-detail", args=(empty.short_name,)) + "#h_history"
+        )
+        self.assertNotContains(response, "Dataset created")
+
+    def test_publisher_without_activity_stream(self):
+        with (
+            patch.object(connections["activity_stream"], "cursor", side_effect=OperationalError),
+            self.assertLogs("iati_dashboard.ui.views", level="WARNING"),
+        ):
+            response = self.client.get(reverse("dash-headlines-publisher-detail", args=("zsl",)))
+        self.assertContains(response, "zsl-activity")
+        self.assertContains(response, "History unavailable")
 
     def test_errors(self):
         """Test the data quality pages"""
@@ -227,6 +283,20 @@ class DatasetHistoryPaginationTests(TestCase):
         self.assertEqual(page3_body.count('class="history-entry"'), 10)
         self.assertIn("?page=2", page3_body)
         self.assertNotIn("?page=4", page3_body)
+
+    def test_unknown_event_does_not_move_visible_entries_to_the_next_page(self) -> None:
+        base_time = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+        self._insert_events(25, base_time)
+        models.DatasetHistoricEvent.objects.using("activity_stream").create(
+            dataset_id=self.dataset.id,
+            message_date=base_time + datetime.timedelta(days=1),
+            message_type="UNKNOWN",
+            payload={},
+        )
+
+        response = self.client.get(reverse("dash-headlines-dataset-detail", args=(self.dataset.short_name,)))
+        self.assertContains(response, "Metadata updated", count=25)
+        self.assertNotContains(response, "?page=2")
 
     def test_empty_history(self) -> None:
         url = reverse("dash-headlines-dataset-detail", args=(self.dataset.short_name,))

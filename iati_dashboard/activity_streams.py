@@ -6,7 +6,7 @@ message_type". Lookup tries the specific pair first and falls back to the
 bare-message_type entry, so a handler registered without a display_category
 acts as the default for all rows of that type.
 
-Each handler supplies a template path and a function that maps the raw
+Each handler supplies a label, a template path and a function that maps the raw
 payload dict to a presentation context dict. `render_message_type_for_payload`
 returns `{"template": ..., "context": ...}` so the templates can
 `{% include ITEM.template %}` and reference `ITEM.context.*` (dataset.html
@@ -28,6 +28,7 @@ class FieldComparisonSpec:
 @dataclass(frozen=True)
 class DatasetHistoricEventHandler:
     template: str
+    label: str
     handler: PayloadHandler
 
 
@@ -38,21 +39,23 @@ def register(
     message_type: str,
     template: str,
     display_category: str | None = None,
+    *,
+    label: str,
 ) -> Callable[[PayloadHandler], PayloadHandler]:
     def decorator(fn: PayloadHandler) -> PayloadHandler:
         REGISTRY[(message_type, display_category)] = DatasetHistoricEventHandler(
-            template=f"_partials/activity_stream/{template}", handler=fn
+            template=f"_partials/activity_stream/{template}", label=label, handler=fn
         )
         return fn
 
     return decorator
 
 
-def message_type_has_handler(
+def get_handler(
     message_type: str,
     display_category: str | None,
-) -> bool:
-    return (message_type, display_category) in REGISTRY or (message_type, None) in REGISTRY
+) -> DatasetHistoricEventHandler | None:
+    return REGISTRY.get((message_type, display_category)) or REGISTRY.get((message_type, None))
 
 
 def render_message_type_for_payload(
@@ -60,10 +63,10 @@ def render_message_type_for_payload(
     display_category: str | None,
     payload: dict | None,
 ) -> dict:
-    handler = REGISTRY.get((message_type, display_category)) or REGISTRY.get((message_type, None))
+    handler = get_handler(message_type, display_category)
     if handler is None:
         return {"template": None, "context": {}}
-    return {"template": handler.template, "context": handler.handler(payload or {})}
+    return {"template": handler.template, "context": {"label": handler.label, **handler.handler(payload or {})}}
 
 
 def get_field_value_from_path(d: Any, path: str) -> Any:
@@ -92,6 +95,7 @@ def diff_fields(
 @register(
     "DATASET_CREATED",
     "dataset_created.html",
+    label="Dataset created",
 )
 def dataset_metadata_any_change(payload: dict) -> dict[str, Any]:
     updated_fields = diff_fields(
@@ -105,12 +109,13 @@ def dataset_metadata_any_change(payload: dict) -> dict[str, Any]:
             FieldComparisonSpec("Visibility", "visibility"),
         ],
     )
-    return {"label": "Dataset created", "updated_fields": updated_fields}
+    return {"updated_fields": updated_fields}
 
 
 @register(
     "DATASET_UPDATED",
     "dataset_field_diff_view.html",
+    label="Metadata updated",
 )
 def dataset_metadata_updated(payload: dict) -> dict[str, Any]:
     updated_fields = diff_fields(
@@ -124,12 +129,13 @@ def dataset_metadata_updated(payload: dict) -> dict[str, Any]:
             FieldComparisonSpec("Visibility", "visibility"),
         ],
     )
-    return {"label": "Metadata updated", "updated_fields": updated_fields}
+    return {"updated_fields": updated_fields}
 
 
 @register(
     "DATASET_CHECK_RESULT",
     "dataset_field_diff_view.html",
+    label="Contents of dataset changed",
     display_category="CONTENT_CHANGED_EXCLUDING_GENERATED_TIMESTAMP",
 )
 def dataset_check_result_content_changed(payload: dict) -> dict[str, Any]:
@@ -141,12 +147,13 @@ def dataset_check_result_content_changed(payload: dict) -> dict[str, Any]:
             FieldComparisonSpec("Content length", "last_known_good_dataset.content_length"),
         ],
     )
-    return {"label": "Contents of dataset changed", "updated_fields": updated_fields}
+    return {"updated_fields": updated_fields}
 
 
 @register(
     "DATASET_CHECK_RESULT",
     "dataset_field_diff_view.html",
+    label="Download status changed",
     display_category="DOWNLOAD_STATUS_CHANGED",
 )
 def dataset_check_result_download_status_changed(payload: dict) -> dict[str, Any]:
@@ -159,4 +166,4 @@ def dataset_check_result_download_status_changed(payload: dict) -> dict[str, Any
             FieldComparisonSpec("Error details", "most_recent_get_attempt.error_details.error_type"),
         ],
     )
-    return {"label": "Download status changed", "updated_fields": updated_fields}
+    return {"updated_fields": updated_fields}
